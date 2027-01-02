@@ -682,6 +682,59 @@ dfn web_take_response(ctxPtr: Ptr, r: Response) -> Unit:
     c.handled = 1
     return
 
+// web_serve_file_ctx writes a file response directly into the context.
+// Building a temporary Response graph here and copying it through
+// web_take_response left the connection task spinning in cleanup after a
+// keep-alive EOF, starving the accept task; direct writes avoid that graph.
+dfn web_serve_file_ctx(ctxPtr: Ptr, req: Request, full: Str) -> Unit:
+    if not file_exists(full):
+        web_default_error(ctxPtr, 404, "not found")
+        return
+    var body = read_file(full)
+    var et = http_etag(body)
+    var c = web_ctx_of(ctxPtr)
+    http_header_set(c.resp.headers, "Content-Type", http_mime_of(full))
+    http_header_set(c.resp.headers, "ETag", et)
+    http_header_set(c.resp.headers, "Accept-Ranges", "bytes")
+    if http_header_get(req.headers, "If-None-Match") == et:
+        c.resp.status = 304
+        c.resp.reason = http_reason(304)
+        c.resp.body = ""
+        c.handled = 1
+        return
+    var total = len(body)
+    var start = 0
+    var end = total - 1
+    var partial = 0
+    var range = http_header_get(req.headers, "Range")
+    if http_starts_with(range, "bytes="):
+        var spec = slice(range, 6, len(range))
+        var dash = http_find(spec, 45, 0)
+        if dash >= 0:
+            var a = slice(spec, 0, dash)
+            var bb = slice(spec, dash + 1, len(spec))
+            if len(a) > 0:
+                start = http_parse_dec(a)
+            if len(bb) > 0:
+                end = http_parse_dec(bb)
+            if start < 0:
+                start = 0
+            if end >= total:
+                end = total - 1
+            if start <= end and start < total:
+                partial = 1
+    if partial == 1:
+        http_header_set(c.resp.headers, "Content-Range", "bytes " + str(start) + "-" + str(end) + "/" + str(total))
+        c.resp.status = 206
+        c.resp.reason = http_reason(206)
+        c.resp.body = slice(body, start, end + 1)
+    else:
+        c.resp.status = 200
+        c.resp.reason = "OK"
+        c.resp.body = body
+    c.handled = 1
+    return
+
 dfn web_serve_static(ctxPtr: Ptr, root: Str, prefix: Str, path: Str, req: Request) -> Unit:
     var rel = slice(path, len(prefix), len(path))
     while len(rel) > 0 and (rel[0] == 47 or rel[0] == 92):
@@ -692,11 +745,7 @@ dfn web_serve_static(ctxPtr: Ptr, root: Str, prefix: Str, path: Str, req: Reques
         return
     if len(rel) == 0:
         rel = "index.html"
-    var fr = http_serve_file(req, web_join(root, rel))
-    if fr.status == 404:
-        web_default_error(ctxPtr, 404, "not found")
-        return
-    web_take_response(ctxPtr, fr)
+    web_serve_file_ctx(ctxPtr, req, web_join(root, rel))
     return
 
 // web_dispatch turns a parsed request into a response. It is pure (no
@@ -738,7 +787,7 @@ dfn web_dispatch(app: App, req: Request) -> Response:
             elif r.kind == WEB_REDIRECT:
                 web_res_redirect(ctxPtr, r.target)
             elif r.kind == WEB_FILE:
-                web_take_response(ctxPtr, http_serve_file(req, r.target))
+                web_serve_file_ctx(ctxPtr, req, r.target)
             else:
                 web_match_parts(r.pattern, path, ctx.params, true)
                 web_invoke(r.handler, ctxPtr, app.user)

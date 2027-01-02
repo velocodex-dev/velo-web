@@ -1,14 +1,15 @@
-// pkg:web server loop: task-per-connection HTTP/1.1 with keep-alive.
+// pkg:web server loop: fixed worker pool HTTP/1.1 with keep-alive.
 //
 // web_serve(app, port) listens and serves forever. web_serve_until(app, port,
 // stop) stops when the stop cell (web_stop_set / web_stop_new) is set: the
 // accept loop is cancelled, the listener closes, and in-flight connections
 // finish their current request before the function returns.
 //
-// Concurrency is cooperative: each accepted connection runs in its own task
-// and suspends in std:net I/O waits, so many connections are served from one
-// thread without blocking each other. Each task owns a fresh arena; a
-// connection closes after app.keepMax requests, which bounds that arena.
+// Concurrency is cooperative with a fixed worker pool: WEB_WORKERS worker
+// tasks pull accepted connections from a bounded WEB_QUEUE queue and suspend
+// in std:net I/O waits, so many connections are served from one thread
+// without blocking each other. When the queue is full the accept task serves
+// the connection inline. A connection closes after app.keepMax requests.
 //
 // Note on shutdown: an idle keep-alive connection is blocked in its request
 // read until app.lim.timeoutMs expires (5000 ms by default); set a shorter
@@ -19,17 +20,18 @@ import "std:net" as net
 import "std:task" as tk
 import "app.velo"
 
-struct ConnArg:
-    fd: Int
+struct WorkerArg:
     app: Ptr
     stop: Ptr
     active: Ptr
+    queue: Ptr
 
 struct AccArg:
     lfd: Int
     app: Ptr
     stop: Ptr
     active: Ptr
+    queue: Ptr
 
 struct AppSlot:
     a: App
@@ -80,6 +82,44 @@ dfn web_stop_set(p: Ptr) -> Unit:
 dfn web_stop_get(p: Ptr) -> Int:
     return web_cell_get(p)
 
+// --- fixed worker pool queue ---
+// Layout: [head, tail, fd+1, fd+1, ...] with WEB_QUEUE slots; storing fd+1
+// lets a zeroed slot mean empty.
+const WEB_WORKERS = 16
+const WEB_QUEUE = 128
+dfn web_queue_cell(q: Ptr, i: Int) -> Ptr:
+    var p = q
+    [unlock-memory-partial]:
+        p = @pfrombits(@pbits(q) + i * 8)
+    return p
+dfn web_queue_new() -> Ptr:
+    var q = @alloc((WEB_QUEUE + 2) * 8)
+    var i = 0
+    while i < WEB_QUEUE + 2:
+        web_cell_set(web_queue_cell(q, i), 0)
+        i = i + 1
+    return q
+dfn web_queue_push(q: Ptr, fd: Int) -> Bool:
+    var head = web_cell_get(web_queue_cell(q, 0))
+    var tail = web_cell_get(web_queue_cell(q, 1))
+    if head - tail >= WEB_QUEUE:
+        return false
+    web_cell_set(web_queue_cell(q, 2 + head % WEB_QUEUE), fd + 1)
+    web_cell_set(web_queue_cell(q, 0), head + 1)
+    return true
+dfn web_queue_pop(q: Ptr) -> Int:
+    var tail = web_cell_get(web_queue_cell(q, 1))
+    var head = web_cell_get(web_queue_cell(q, 0))
+    if tail >= head:
+        return 0 - 1
+    var slot = web_queue_cell(q, 2 + tail % WEB_QUEUE)
+    var v = web_cell_get(slot)
+    if v == 0:
+        return 0 - 1
+    web_cell_set(slot, 0)
+    web_cell_set(web_queue_cell(q, 1), tail + 1)
+    return v - 1
+
 // --- connection handling ---
 
 dfn web_wants_keep(req: Request) -> Bool:
@@ -117,18 +157,25 @@ dfn web_serve_conn_ptr(appPtr: Ptr, fd: Int, stop: Ptr) -> Unit:
     http_close(fd)
     return
 
-dfn web_conn_task(arg: Ptr) -> Unit:
-    var fd = 0
+dfn web_worker_task(arg: Ptr) -> Unit:
     var app = web_null()
     var stop = web_null()
     var active = web_null()
+    var queue = web_null()
     [unlock-memory-partial]:
-        fd = @load_u64(arg)
-        app = @pfrombits(@load_u64(@pfrombits(@pbits(arg) + 8)))
-        stop = @pfrombits(@load_u64(@pfrombits(@pbits(arg) + 16)))
-        active = @pfrombits(@load_u64(@pfrombits(@pbits(arg) + 24)))
-    web_serve_conn_ptr(app, fd, stop)
-    web_cell_add(active, 0 - 1)
+        app = @pfrombits(@load_u64(arg))
+        stop = @pfrombits(@load_u64(@pfrombits(@pbits(arg) + 8)))
+        active = @pfrombits(@load_u64(@pfrombits(@pbits(arg) + 16)))
+        queue = @pfrombits(@load_u64(@pfrombits(@pbits(arg) + 24)))
+    while true:
+        var fd = web_queue_pop(queue)
+        if fd >= 0:
+            web_serve_conn_ptr(app, fd, stop)
+            web_cell_add(active, 0 - 1)
+        elif web_stop_get(stop) != 0 and web_cell_get(active) == 0:
+            @sleep_ms(1000)
+        else:
+            @sleep_ms(1)
     return
 
 dfn web_accept_task(arg: Ptr) -> Unit:
@@ -136,19 +183,21 @@ dfn web_accept_task(arg: Ptr) -> Unit:
     var app = web_null()
     var stop = web_null()
     var active = web_null()
+    var queue = web_null()
     [unlock-memory-partial]:
         lfd = @load_u64(arg)
         app = @pfrombits(@load_u64(@pfrombits(@pbits(arg) + 8)))
         stop = @pfrombits(@load_u64(@pfrombits(@pbits(arg) + 16)))
         active = @pfrombits(@load_u64(@pfrombits(@pbits(arg) + 24)))
+        queue = @pfrombits(@load_u64(@pfrombits(@pbits(arg) + 32)))
     while web_stop_get(stop) == 0:
         var c = http_accept(lfd)
         if c < 0:
             return
         web_cell_add(active, 1)
-        var job = ConnArg(c, app, stop, active)
-        [unlock-memory-partial]:
-            var hh = @task_spawn(@addr(web_conn_task), @addr(job), 32)
+        if not web_queue_push(queue, c):
+            web_serve_conn_ptr(app, c, stop)
+            web_cell_add(active, 0 - 1)
     return
 
 // web_serve_until serves until stop is set, then closes the listener and
@@ -162,10 +211,17 @@ dfn web_serve_fd_until(app: App, fd: Int, stop: Ptr) -> Unit:
     var appPtr = web_null()
     [unlock-memory-partial]:
         appPtr = @addr(app)
-    var arg = AccArg(fd, appPtr, stop, active)
+    var queue = web_queue_new()
+    var warg = WorkerArg(appPtr, stop, active, queue)
+    var wi = 0
+    while wi < WEB_WORKERS:
+        [unlock-memory-partial]:
+            var wh = @task_spawn(@addr(web_worker_task), @addr(warg), 32)
+        wi = wi + 1
+    var arg = AccArg(fd, appPtr, stop, active, queue)
     var handle = web_null()
     [unlock-memory-partial]:
-        handle = @task_spawn(@addr(web_accept_task), @addr(arg), 32)
+        handle = @task_spawn(@addr(web_accept_task), @addr(arg), 40)
     while web_stop_get(stop) == 0:
         @sleep_ms(5)
     tk.task_cancel(handle)
