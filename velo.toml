@@ -5,7 +5,7 @@
 name = "web"
 version = "0.1.0"
 description = "Routing, handlers, templates, JSON, cookies and a concurrent server for building sites and APIs in pure Velo."
-type = "lib"
+type = "library"
 entry = "src/web.velo"
 src = "src"
 
